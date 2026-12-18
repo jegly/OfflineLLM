@@ -98,6 +98,8 @@ dependencies {
     // Hilt
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
+    // Hilt 2.61 ships kotlin-metadata-jvm 2.4.x, which rejects Kotlin 2.5 metadata. Drop once Hilt catches up.
+    ksp("org.jetbrains.kotlin:kotlin-metadata-jvm:2.5.0")
     implementation(libs.hilt.lifecycle.viewmodel.compose)
 
     // Room
