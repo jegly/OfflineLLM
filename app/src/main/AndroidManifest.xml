@@ -15,6 +15,14 @@
     <!-- android.permission.ACCESS_NETWORK_STATE -->
     <!-- android.permission.ACCESS_WIFI_STATE -->
 
+    <!-- Without this Android hides every text-to-speech engine but the preinstalled one.
+         It only makes them visible; it is not a permission. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".OfflineLLMApplication"
         android:allowBackup="false"
@@ -31,7 +39,6 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:filterTouchesWhenObscured="true"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.OfflineLLM">
             <intent-filter>

@@ -7,87 +7,137 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
 import java.util.Locale
-import java.util.UUID
 
+/**
+ * Reads text aloud with the engine chosen in system settings. The engine is started on first
+ * use and swapped when that choice changes. Main thread only.
+ */
 class TtsHelper(private val context: Context) {
 
-    private var tts: TextToSpeech? = null
-    private var isReady = false
-    private var onDoneCallback: (() -> Unit)? = null
     private val handler = Handler(Looper.getMainLooper())
 
-    init {
-        tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val result = tts?.setLanguage(Locale.getDefault())
-                isReady = result != TextToSpeech.LANG_MISSING_DATA
-                        && result != TextToSpeech.LANG_NOT_SUPPORTED
-                if (!isReady) {
-                    val enResult = tts?.setLanguage(Locale.ENGLISH)
-                    isReady = enResult != TextToSpeech.LANG_MISSING_DATA
-                            && enResult != TextToSpeech.LANG_NOT_SUPPORTED
-                }
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        handler.post { onDoneCallback?.invoke() }
-                    }
-                    @Deprecated("Deprecated")
-                    override fun onError(utteranceId: String?) {
-                        handler.post { onDoneCallback?.invoke() }
-                    }
-                })
-            }
-        }
-    }
+    private var tts: TextToSpeech? = null
+    private var engineName: String? = null
+    private var isReady = false
+
+    // Identifies the current speak() call; callbacks from earlier ones are ignored.
+    private var session = 0
+    private var onDone: (() -> Unit)? = null
+    private var pendingText: String? = null
 
     fun speak(text: String, onDone: () -> Unit = {}) {
-        onDoneCallback = onDone
+        session++
+        this.onDone = onDone
 
-        if (!isReady) {
-            handler.post {
-                Toast.makeText(
-                    context,
-                    "TTS unavailable. Go to Settings > Accessibility > Text-to-speech to configure.",
-                    Toast.LENGTH_LONG
-                ).show()
-                onDone()
-            }
-            return
+        val current = tts
+        if (current != null && current.defaultEngine != engineName) shutdownEngine()
+
+        if (isReady) {
+            startSpeaking(text)
+        } else {
+            pendingText = text
+            if (tts == null) startEngine()
         }
-
-        val utteranceId = UUID.randomUUID().toString()
-        val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-
-        if (result != TextToSpeech.SUCCESS) {
-            handler.post {
-                Toast.makeText(context, "TTS failed to start.", Toast.LENGTH_SHORT).show()
-                onDone()
-            }
-            return
-        }
-
-        // Safety timeout: reset button after 60 seconds max
-        handler.postDelayed({
-            if (tts?.isSpeaking != true) {
-                onDoneCallback?.invoke()
-            }
-        }, 60000)
     }
 
     fun stop() {
+        session++
+        onDone = null
+        pendingText = null
         tts?.stop()
-        handler.post { onDoneCallback?.invoke() }
-        onDoneCallback = null
     }
 
-    fun isSpeaking(): Boolean = tts?.isSpeaking == true
-
     fun shutdown() {
+        stop()
         handler.removeCallbacksAndMessages(null)
-        tts?.stop()
+        shutdownEngine()
+    }
+
+    private fun startEngine() {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            // Posted because a missing engine is reported from inside the constructor.
+            handler.post { if (engine === tts) onEngineStarted(status) }
+        }
+        tts = engine
+        engineName = engine.defaultEngine
+    }
+
+    private fun onEngineStarted(status: Int) {
+        val engine = tts ?: return
+        if (status != TextToSpeech.SUCCESS) {
+            shutdownEngine()
+            fail("Text-to-speech is unavailable. Choose an engine in Android Settings > Text-to-speech output.")
+            return
+        }
+
+        // An engine that supports neither locale still has a voice of its own.
+        if (engine.setLanguage(Locale.getDefault()) < TextToSpeech.LANG_AVAILABLE) {
+            engine.setLanguage(Locale.ENGLISH)
+        }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) = finished(utteranceId, failed = false)
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) = finished(utteranceId, failed = true)
+            override fun onError(utteranceId: String?, errorCode: Int) = finished(utteranceId, failed = true)
+        })
+        isReady = true
+        pendingText?.let { startSpeaking(it) }
+    }
+
+    private fun startSpeaking(text: String) {
+        pendingText = null
+        val engine = tts ?: return
+        // Engines reject anything longer than this outright.
+        val parts = splitForSpeech(markdownToSpeech(text), TextToSpeech.getMaxSpeechInputLength() - 1)
+        if (parts.isEmpty()) {
+            complete()
+            return
+        }
+        engine.stop()
+        parts.forEachIndexed { index, part ->
+            val isLast = index == parts.lastIndex
+            val id = "$session:${if (isLast) LAST else index.toString()}"
+            if (engine.speak(part, TextToSpeech.QUEUE_ADD, null, id) != TextToSpeech.SUCCESS) {
+                // Usually a dead service connection; the next tap starts a new one.
+                shutdownEngine()
+                fail("Text-to-speech failed to start.")
+                return
+            }
+        }
+    }
+
+    /** Called on a binder thread. */
+    private fun finished(utteranceId: String?, failed: Boolean) {
+        handler.post {
+            val (id, part) = utteranceId?.split(':')?.takeIf { it.size == 2 } ?: return@post
+            if (id != session.toString()) return@post
+            if (failed) tts?.stop()
+            if (failed || part == LAST) complete()
+        }
+    }
+
+    private fun complete() {
+        val callback = onDone
+        onDone = null
+        callback?.invoke()
+    }
+
+    private fun fail(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        pendingText = null
+        complete()
+    }
+
+    private fun shutdownEngine() {
+        isReady = false
         tts?.shutdown()
         tts = null
-        isReady = false
+        engineName = null
+    }
+
+    private companion object {
+        const val LAST = "last"
     }
 }

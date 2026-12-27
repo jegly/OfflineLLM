@@ -2,6 +2,7 @@ package com.jegly.offlineLLM.ui.components
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import com.jegly.offlineLLM.utils.preprocessForMath
@@ -19,7 +20,7 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
 ) {
     Markdown(
-        content = preprocessForMath(content),
+        content = remember(content) { preprocessForMath(content) },
         modifier = modifier,
         colors = markdownColor(
             text = textColor,
