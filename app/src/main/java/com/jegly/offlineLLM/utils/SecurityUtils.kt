@@ -10,9 +10,10 @@ object SecurityUtils {
 
     /**
      * Sanitize user input before sending to inference engine.
-     * Escapes special characters and enforces max length.
+     * The length cap only guards against absurd pastes; the native layer checks the
+     * token count against the context size and reports it.
      */
-    fun sanitizePrompt(input: String, maxLength: Int = 2048): String {
+    fun sanitizePrompt(input: String, maxLength: Int = 65_536): String {
         return input
             .take(maxLength)
             .replace("\u0000", "") // Remove null bytes

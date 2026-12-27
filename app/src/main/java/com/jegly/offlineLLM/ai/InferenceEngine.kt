@@ -1,41 +1,26 @@
 package com.jegly.offlineLLM.ai
 
+import android.util.Log
 import com.jegly.offlineLLM.smollm.SmolLM
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
-import kotlin.time.measureTime
 
+/**
+ * Serialises access to the native model: loading, resetting and generating never overlap.
+ * To interrupt a running [generate], call [requestStop]; it returns what it has so far.
+ */
 class InferenceEngine {
 
     private val instance = SmolLM()
-    private val stateLock = ReentrantLock()
-
-    @Volatile
-    private var generationJob: Job? = null
-
-    @Volatile
-    private var loadJob: Job? = null
-
-    val isModelLoaded = AtomicBoolean(false)
-
-    @Volatile
-    var isGenerating = false
-        private set
+    private val mutex = Mutex()
 
     data class GenerationResult(
         val response: String,
         val tokensPerSecond: Float,
-        val durationSeconds: Int,
         val contextLengthUsed: Int,
+        val stopped: Boolean,
     )
 
     /** Loads ggml backend plugins (best CPU variant + Vulkan) from the app's lib dir. */
@@ -47,201 +32,99 @@ class InferenceEngine {
     /** Registered backends and the CPU feature variant selected for this device. */
     fun getBackendInfo(): String = instance.getBackendInfo()
 
-    fun loadModel(
-        modelPath: String,
-        params: SmolLM.InferenceParams = SmolLM.InferenceParams(),
-        systemPrompt: String = "",
-        conversationHistory: List<Pair<String, String>> = emptyList(),
-        onSuccess: () -> Unit,
-        onError: (Exception) -> Unit,
-    ) {
-        stateLock.withLock {
-            loadJob?.cancel()
-
-            loadJob = CoroutineScope(Dispatchers.Default).launch {
-                try {
-                    try {
-                        instance.load(modelPath, params)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // GPU offload can fail on flaky Vulkan drivers or when VRAM
-                        // allocation is refused — retry once fully on CPU before
-                        // giving up, so the app stays usable with GPU toggled on.
-                        if (params.nGpuLayers > 0) {
-                            android.util.Log.w(
-                                "InferenceEngine",
-                                "GPU-accelerated load failed (${e.message}); retrying on CPU"
-                            )
-                            instance.load(modelPath, params.copy(nGpuLayers = 0))
-                        } else {
-                            throw e
-                        }
-                    }
-
-                    if (systemPrompt.isNotBlank()) {
-                        instance.addSystemPrompt(systemPrompt)
-                    }
-
-                    for ((role, content) in conversationHistory) {
-                        instance.addChatMessage(role, content)
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        isModelLoaded.set(true)
-                        onSuccess()
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        onError(e)
-                    }
-                }
+    /** Replaces the loaded model. Returns the context size it was given. */
+    suspend fun loadModel(modelPath: String, params: SmolLM.InferenceParams): Int = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                instance.load(modelPath, params)
+            } catch (e: IllegalStateException) {
+                // GPU offload can fail on flaky Vulkan drivers or when VRAM
+                // allocation is refused — retry once fully on CPU before
+                // giving up, so the app stays usable with GPU toggled on.
+                if (params.nGpuLayers <= 0) throw e
+                Log.w("InferenceEngine", "GPU-accelerated load failed (${e.message}); retrying on CPU")
+                instance.load(modelPath, params.copy(nGpuLayers = 0))
             }
+            instance.getContextLength()
         }
     }
+
+    /** Starts a conversation on the loaded model, dropping the previous one. */
+    suspend fun startSession(systemPrompt: String, history: List<Pair<String, String>>) = mutex.withLock {
+        withContext(Dispatchers.Default) {
+            instance.resetChat()
+            if (systemPrompt.isNotBlank()) instance.addSystemPrompt(systemPrompt)
+            for ((role, content) in history) instance.addChatMessage(role, content)
+        }
+    }
+
+    suspend fun setSampling(params: SmolLM.InferenceParams) = mutex.withLock { instance.setSampling(params) }
 
     suspend fun unloadModel() {
-        val jobToJoin: Job?
-        stateLock.withLock {
-            loadJob?.cancel()
-            jobToJoin = generationJob
-            isModelLoaded.set(false)
-            isGenerating = false
-        }
-        // Signal the native side to stop first — this makes the blocking
-        // completionLoop() JNI call return promptly instead of waiting for
-        // the next token, so the coroutine cancellation can take effect.
-        try { instance.stop() } catch (_: Exception) {}
-        jobToJoin?.cancel()
-        // Now wait for the generation coroutine to fully exit before freeing
-        // native memory. 5 s timeout as a safeguard against a stuck JNI call.
-        withTimeoutOrNull(5_000) {
-            try { jobToJoin?.join() } catch (_: Exception) {}
-        }
-        try { instance.close() } catch (_: Exception) {}
+        instance.requestStop()
+        mutex.withLock { withContext(Dispatchers.IO) { instance.close() } }
     }
 
-    fun generateResponse(
+    /**
+     * Generates a reply of at most [maxTokens] tokens.
+     *
+     * @param shouldStop polled between tokens; pair it with [requestStop], which also
+     *   interrupts prompt processing
+     * @param onUpdate receives the whole reply so far, on the inference thread
+     */
+    suspend fun generate(
         query: String,
-        onToken: (String) -> Unit,
-        onComplete: (GenerationResult) -> Unit,
-        onCancelled: () -> Unit,
-        onError: (Exception) -> Unit,
-    ) {
-        stateLock.withLock {
-            if (!isModelLoaded.get()) {
-                onError(IllegalStateException("Model not loaded"))
-                return
-            }
+        maxTokens: Int,
+        stripThinking: Boolean,
+        shouldStop: () -> Boolean,
+        onUpdate: (String) -> Unit,
+    ): GenerationResult = mutex.withLock {
+        withContext(Dispatchers.Default) {
+            val raw = StringBuilder()
+            var tokens = 0
+            var lastUpdate = 0L
 
-            generationJob?.cancel()
-
-            generationJob = CoroutineScope(Dispatchers.Default).launch {
+            if (!shouldStop()) {
                 try {
-                    isGenerating = true
-                    val fullResponse = StringBuilder()
-                    var stopRequested = false
-                    var tokensSinceLastEmit = 0
-
-                    val duration = measureTime {
-                        instance.getResponseAsFlow(query).collect { piece ->
-                            if (stopRequested) return@collect
-
-                            fullResponse.append(piece)
-
-                            // Only scan the tail for stop sequences — avoids full-string scan every token
-                            val tail = if (fullResponse.length > 200) fullResponse.substring(fullResponse.length - 200) else fullResponse.toString()
-                            if (containsStopSequence(tail)) {
-                                stopRequested = true
-                                return@collect
-                            }
-
-                            // Batch UI updates every 3 tokens to reduce Main thread dispatches
-                            // and Compose recompositions without visible latency
-                            tokensSinceLastEmit++
-                            if (tokensSinceLastEmit >= 3) {
-                                tokensSinceLastEmit = 0
-                                val displayResponse = cleanModelOutput(fullResponse.toString(), isFinal = false)
-                                if (displayResponse.isNotBlank() || fullResponse.isEmpty()) {
-                                    withContext(Dispatchers.Main) {
-                                        onToken(displayResponse)
-                                    }
-                                }
-                            }
+                    instance.generate(query) { piece ->
+                        raw.append(piece)
+                        tokens++
+                        // Cleaning and drawing cover the whole reply, so doing it for every
+                        // token would take time from inference as the reply grows.
+                        val now = System.nanoTime()
+                        if (now - lastUpdate >= UPDATE_INTERVAL_NS) {
+                            lastUpdate = now
+                            val text = OutputCleaner.clean(raw.toString(), isFinal = false, stripThinking)
+                            if (text.isNotEmpty()) onUpdate(text)
                         }
+                        tokens < maxTokens && !shouldStop()
                     }
-
-                    // Final cleanup
-                    val fullResponseStr = fullResponse.toString()
-                    val finalResponse = cleanModelOutput(fullResponseStr, isFinal = true).let {
-                        if (it.isBlank()) {
-                            if (fullResponseStr.isNotBlank()) "(No visible content produced)" else "(Empty response)"
-                        } else it
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        isGenerating = false
-                        onComplete(
-                            GenerationResult(
-                                response = finalResponse,
-                                tokensPerSecond = instance.getResponseGenerationSpeed(),
-                                durationSeconds = duration.inWholeSeconds.toInt(),
-                                contextLengthUsed = instance.getContextLengthUsed(),
-                            )
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    isGenerating = false
-                    withContext(Dispatchers.Main) { onCancelled() }
-                } catch (e: Exception) {
-                    isGenerating = false
-                    withContext(Dispatchers.Main) { onError(e) }
+                } catch (e: IllegalStateException) {
+                    // Keep a reply that broke off halfway; there is nothing to keep otherwise.
+                    if (raw.isBlank()) throw e
+                    Log.w("InferenceEngine", "generation ended early: ${e.message}")
                 }
             }
+
+            val stopped = shouldStop()
+            val text = OutputCleaner.clean(raw.toString(), isFinal = true, stripThinking)
+            GenerationResult(
+                response = when {
+                    text.isNotEmpty() || stopped -> text
+                    raw.isNotBlank() -> "(No visible content produced)"
+                    else -> "(Empty response)"
+                },
+                tokensPerSecond = instance.getResponseGenerationSpeed(),
+                contextLengthUsed = instance.getContextLengthUsed(),
+                stopped = stopped,
+            )
         }
     }
 
-    private fun containsStopSequence(text: String): Boolean {
-        val stops = listOf("<turn|", "<|turn_end|>", "<turn_end|>", "<start_of_turn>", "<end_of_turn>")
-        return stops.any { text.contains(it, ignoreCase = true) }
+    /** Interrupts a running [generate]. Safe to call at any time, from any thread. */
+    fun requestStop() = instance.requestStop()
+
+    private companion object {
+        const val UPDATE_INTERVAL_NS = 80_000_000L
     }
-
-    private fun cleanModelOutput(raw: String, isFinal: Boolean): String {
-        var cleaned = raw
-            .replace(Regex("<think>.*?</think>", RegexOption.DOT_MATCHES_ALL), "")
-            .replace(Regex("<think>.*", RegexOption.DOT_MATCHES_ALL), "")
-            .replace(Regex("<turn\\|.*?\\|>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<\\|turn_end\\|>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<turn_end\\|>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<start_of_turn>.*?\\n", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<end_of_turn>", RegexOption.IGNORE_CASE), "")
-            .replace("System instruction:", "")
-
-        if (!isFinal) {
-            // Buffer to prevent tag fragments from flickering
-            val potentialTagStart = listOf("<turn", "<|turn", "<|", "<start", "<")
-            for (p in potentialTagStart) {
-                if (cleaned.endsWith(p, ignoreCase = true)) {
-                    return cleaned.substring(0, cleaned.length - p.length).trim()
-                }
-            }
-        } else {
-            // Final pass to remove any trailing tag fragments
-            cleaned = cleaned.replace(Regex("<.*$", RegexOption.IGNORE_CASE), "")
-        }
-
-        return cleaned.trim()
-    }
-
-    fun stopGeneration() {
-        try { instance.stop() } catch (_: Exception) {}
-        stateLock.withLock {
-            generationJob?.cancel()
-            isGenerating = false
-        }
-    }
-
-    fun isReady(): Boolean = isModelLoaded.get() && !isGenerating
 }

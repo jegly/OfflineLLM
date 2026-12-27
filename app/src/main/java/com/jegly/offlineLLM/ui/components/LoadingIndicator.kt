@@ -10,7 +10,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -21,7 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -72,8 +71,12 @@ fun LoadingIndicator(
                 Box(
                     modifier = Modifier
                         .size(8.dp)
-                        .offset(y = offsetY.dp)
-                        .alpha(alpha)
+                        // Read in the draw phase: no recomposition or layout per frame,
+                        // which matters while the CPU is busy with the prompt.
+                        .graphicsLayer {
+                            translationY = offsetY.dp.toPx()
+                            this.alpha = alpha
+                        }
                         .background(
                             color = MaterialTheme.colorScheme.primary,
                             shape = CircleShape

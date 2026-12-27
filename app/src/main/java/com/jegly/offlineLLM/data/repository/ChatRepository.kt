@@ -41,6 +41,12 @@ class ChatRepository @Inject constructor(
     private val messageDao: MessageDao,
     private val modelDao: ModelDao,
 ) {
+    private val exportJson = Json {
+        prettyPrint = true
+        encodeDefaults = true // writes the format version
+    }
+    private val importJson = Json { ignoreUnknownKeys = true }
+
     // Conversations
     fun getAllConversations(): Flow<List<Conversation>> = conversationDao.getAllConversations()
 
@@ -54,7 +60,7 @@ class ChatRepository @Inject constructor(
         return conversation
     }
 
-    suspend fun updateConversation(conversation: Conversation) = conversationDao.update(conversation)
+    suspend fun renameConversation(id: String, title: String) = conversationDao.updateTitle(id, title)
 
     suspend fun deleteConversation(id: String) = conversationDao.delete(id)
 
@@ -108,36 +114,22 @@ class ChatRepository @Inject constructor(
 
     // Export / Import Meow
     suspend fun exportChatsToJson(): String {
-        val json = Json { prettyPrint = true }
-        val conversations = conversationDao.getAllConversations() // we need sync version
-        val allConvs = mutableListOf<Conversation>()
-        // Use a simple collect approach
-        val count = conversationDao.getCount()
-        if (count == 0) return json.encodeToString(ExportData(chats = emptyList()))
-
-        val exportedChats = mutableListOf<ExportedChat>()
-        // We need sync access for export, get all conversations
-        val convList = getMostRecentConversation()?.let { recent ->
-            // Workaround: get all messages for each conversation
-            listOf(recent) // This will be handled properly in the ViewModel
-        } ?: emptyList()
-
-        return json.encodeToString(ExportData(chats = exportedChats))
-    }
-
-    suspend fun exportAllChats(): String {
-        val json = Json { prettyPrint = true }
-        val exportedChats = mutableListOf<ExportedChat>()
-
-        // We can't easily collect Flow here, so we use a different approach
-        // The ViewModel will handle the full export logic Meow
-        return json.encodeToString(ExportData(chats = exportedChats))
+        val chats = conversationDao.getAllConversationsSync().map { conversation ->
+            ExportedChat(
+                title = conversation.title,
+                systemPromptKey = conversation.systemPromptKey,
+                createdAt = conversation.createdAt,
+                messages = messageDao.getMessagesForConversationSync(conversation.id).map {
+                    ExportedMessage(role = it.role, content = it.content, timestamp = it.timestamp)
+                },
+            )
+        }
+        return exportJson.encodeToString(ExportData(chats = chats))
     }
 
     suspend fun importChatsFromJson(jsonString: String): Result<Int> {
         return try {
-            val json = Json { ignoreUnknownKeys = true }
-            val data = json.decodeFromString<ExportData>(jsonString)
+            val data = importJson.decodeFromString<ExportData>(jsonString)
             var count = 0
             for (chat in data.chats) {
                 val conversation = Conversation(
@@ -148,16 +140,16 @@ class ChatRepository @Inject constructor(
                     messageCount = chat.messages.size
                 )
                 conversationDao.insert(conversation)
-                for (msg in chat.messages) {
-                    messageDao.insert(
+                messageDao.insertAll(
+                    chat.messages.map { msg ->
                         Message(
                             conversationId = conversation.id,
                             role = msg.role,
                             content = msg.content,
                             timestamp = msg.timestamp
                         )
-                    )
-                }
+                    }
+                )
                 count++
             }
             Result.success(count)

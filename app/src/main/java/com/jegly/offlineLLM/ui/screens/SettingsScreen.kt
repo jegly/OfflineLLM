@@ -83,6 +83,7 @@ import com.jegly.offlineLLM.ui.theme.catppuccinAccentColor
 import com.jegly.offlineLLM.ui.theme.catppuccinFlavorFromKey
 import com.jegly.offlineLLM.ui.theme.draculaAccentColor
 import com.jegly.offlineLLM.utils.FileUtils
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -295,7 +296,7 @@ fun SettingsScreen(
             }
             var fontScaleValue by remember { mutableFloatStateOf(uiState.fontScale) }
             ParamSlider(
-                label = "Text Size: ${(fontScaleValue * 100).toInt()}%",
+                label = "Text Size: ${(fontScaleValue * 100).roundToInt()}%",
                 description = "Scales all app text. 100% = default.",
                 value = fontScaleValue,
                 onValueChange = { fontScaleValue = it },
@@ -371,14 +372,23 @@ fun SettingsScreen(
                 }
                 Switch(checked = uiState.useGpu, onCheckedChange = { viewModel.setUseGpu(it) })
             }
+            if (uiState.gpuDeviceName.contains("Mali", ignoreCase = true) ||
+                uiState.gpuDeviceName.contains("Immortalis", ignoreCase = true)
+            ) {
+                Text(
+                    "Not recommended on Mali GPUs: it is usually much slower than the CPU and can make the whole phone lag while it writes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             if (uiState.useGpu) {
                 var gpuLayersValue by remember { mutableFloatStateOf(uiState.gpuLayers.toFloat()) }
                 ParamSlider(
-                    label = "GPU Layers: ${gpuLayersValue.toInt()}" + if (gpuLayersValue.toInt() >= 99) " (all)" else "",
+                    label = "GPU Layers: ${gpuLayersValue.roundToInt()}" + if (gpuLayersValue.roundToInt() >= 99) " (all)" else "",
                     description = "How many model layers to offload to the GPU. 99 = everything. Lower this if GPU loading fails or the device runs out of memory.",
                     value = gpuLayersValue,
                     onValueChange = { gpuLayersValue = it },
-                    onValueChangeFinished = { viewModel.setGpuLayers(gpuLayersValue.toInt()) },
+                    onValueChangeFinished = { viewModel.setGpuLayers(gpuLayersValue.roundToInt()) },
                     valueRange = 1f..99f,
                     steps = 97,
                 )
@@ -386,11 +396,11 @@ fun SettingsScreen(
             val maxThreads = remember { Runtime.getRuntime().availableProcessors() }
             var threadsValue by remember { mutableFloatStateOf(uiState.numThreads.toFloat()) }
             ParamSlider(
-                label = "CPU Threads: ${threadsValue.toInt()}",
-                description = "Threads used for inference. More is faster up to a point; too many causes throttling on phones.",
+                label = "CPU Threads: ${threadsValue.roundToInt()}",
+                description = "Threads used to generate text. The number of fast cores (2 to 4) is usually best; more is often slower.",
                 value = threadsValue,
                 onValueChange = { threadsValue = it },
-                onValueChangeFinished = { viewModel.setNumThreads(threadsValue.toInt()) },
+                onValueChangeFinished = { viewModel.setNumThreads(threadsValue.roundToInt()) },
                 valueRange = 1f..maxThreads.toFloat(),
                 steps = (maxThreads - 2).coerceAtLeast(0),
             )
@@ -428,7 +438,7 @@ fun SettingsScreen(
                 Switch(checked = uiState.kvCacheQ8, onCheckedChange = { viewModel.setKvCacheQ8(it) })
             }
             Text(
-                "Changes apply the next time a model is loaded.",
+                "Changes apply when you return to the chat; the model reloads if it has to.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -471,7 +481,7 @@ fun SettingsScreen(
                 onValueChange = { tempValue = it },
                 onValueChangeFinished = { viewModel.setTemperature(tempValue) },
                 valueRange = 0.1f..2.0f,
-                steps = 38,
+                steps = 37,
             )
 
             // Top-P (nucleus sampling)
@@ -483,7 +493,7 @@ fun SettingsScreen(
                 onValueChange = { topPValue = it },
                 onValueChangeFinished = { viewModel.setTopP(topPValue) },
                 valueRange = 0.1f..1.0f,
-                steps = 18,
+                steps = 17,
             )
 
             // Top-K
@@ -492,10 +502,10 @@ fun SettingsScreen(
                 label = "Top-K: $topKValue",
                 description = "Limits token selection to the K most likely next tokens. Lower = more focused. 0 = disabled.",
                 value = topKValue.toFloat(),
-                onValueChange = { topKValue = it.toInt() },
+                onValueChange = { topKValue = it.roundToInt() },
                 onValueChangeFinished = { viewModel.setTopK(topKValue) },
                 valueRange = 0f..100f,
-                steps = 20,
+                steps = 19,
             )
 
             // Min-P
@@ -507,7 +517,7 @@ fun SettingsScreen(
                 onValueChange = { minPValue = it },
                 onValueChangeFinished = { viewModel.setMinP(minPValue) },
                 valueRange = 0.0f..0.5f,
-                steps = 10,
+                steps = 9,
             )
 
             // Repeat Penalty
@@ -519,7 +529,7 @@ fun SettingsScreen(
                 onValueChange = { repeatValue = it },
                 onValueChangeFinished = { viewModel.setRepeatPenalty(repeatValue) },
                 valueRange = 1.0f..2.0f,
-                steps = 20,
+                steps = 19,
             )
 
             // Max tokens
@@ -547,13 +557,13 @@ fun SettingsScreen(
             // Context size slider
             var ctxValue by remember { mutableFloatStateOf(uiState.contextSize.toFloat()) }
             ParamSlider(
-                label = "Context Size: ${ctxValue.toInt()}",
+                label = "Context Size: ${ctxValue.roundToInt()}",
                 description = "How many tokens of conversation history the model can see. Larger = more memory of past messages but uses more RAM.",
                 value = ctxValue,
                 onValueChange = { ctxValue = it },
-                onValueChangeFinished = { viewModel.setContextSize(ctxValue.toInt()) },
+                onValueChangeFinished = { viewModel.setContextSize(ctxValue.roundToInt()) },
                 valueRange = 512f..16384f,
-                steps = 31,
+                steps = 30,
             )
 
             HorizontalDivider()

@@ -19,6 +19,9 @@ interface MessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: Message)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(messages: List<Message>)
+
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun delete(id: String)
 

@@ -63,7 +63,7 @@ If this project helped you, please ⭐️ star it. **Also try [Box](https://gith
 - **Translator** — 75+ languages
 - **Advanced Sampling** — Temperature, Top-P, Top-K, Min-P, Repeat Penalty
 - **System Prompts** — General, Coder, Creative Writer, Tutor, Translator
-- **Markdown + TTS** — formatted responses, read aloud via system TTS
+- **Markdown + TTS** — formatted responses, read aloud by the text-to-speech engine chosen in Android settings
 - **Thinking Tag Stripping** — hides `<think>` blocks from reasoning models
 - **Theming** — 11 Ptyxis terminal palettes (Cobalt Neon default) + Catppuccin (all 4 flavors × 14 accents) + Dracula (7 accents) + System / Light / Dark / AMOLED with Material You accents, plus monochrome-accent mode
 - **13 Bundled Fonts** — from Turret Road (default) to IBM Plex, Playfair Display, and Press Start 2P, with an app-wide text-size slider
@@ -97,11 +97,11 @@ adb install OfflineLLM-5.1.4-PQC-signed.apk
 ## Performance
 
 - **CPU**: the APK bundles seven `ggml-cpu` kernel variants (armv8.0 → armv9.2); at load time ggml scores them against your CPU's features and loads the fastest one. Prompt processing additionally uses every core, while generation sticks to the big cores.
-- **GPU**: Settings → Performance → *GPU Acceleration (Vulkan)*. Biggest wins on Adreno-class GPUs and anything with cooperative-matrix support; Mali midrange may tie the CPU. If a GPU load fails, the app automatically retries on CPU. Note that on many mobile GPUs — Mali especially — token generation is memory-bandwidth-bound and the CPU kernels can be *faster*; if the GPU toggle feels slower, it probably is, so turn it back off.
+- **GPU**: Settings → Performance → *GPU Acceleration (Vulkan)*. Biggest wins on Adreno-class GPUs and anything with cooperative-matrix support; Mali and Immortalis GPUs are usually slower than the CPU, sometimes several times slower, and can make the phone lag, so the app warns about them. If a GPU load fails, the app automatically retries on CPU. Note that on many mobile GPUs — Mali especially — token generation is memory-bandwidth-bound and the CPU kernels can be *faster*; if the GPU toggle feels slower, it probably is, so turn it back off.
 - **Long chats**: turn 2 onward only processes your new message — no more re-crunching the whole conversation each turn.
-- **Threading**: ggml's own thread pool is used rather than OpenMP, which is what makes the CPU-thread settings actually take effect and keeps generation off the efficiency cores (upstream's Android build does the same).
+- **Threading**: ggml's own thread pool is used rather than OpenMP, which is what makes the CPU-thread settings actually take effect and keeps generation off the efficiency cores. The default is the number of fast cores, between 2 and 4.
 - **Check what you actually got**: Settings → Performance → *Active backend* lists the selected backend and its feature flags. `DOTPROD` plus `MATMUL_INT8` means the fast quantized-matmul kernels are running; a device showing only `NEON` fell back to the armv8.0 baseline and will be several times slower.
-- All performance settings apply the next time a model is loaded.
+- Performance settings apply when you return to the chat; the model reloads only if the setting needs it. Switching chats does not reload it.
 
 ## Recommended Models
 
@@ -152,7 +152,7 @@ First build compiles llama.cpp from source, including ~1,400 Vulkan compute shad
   - `data/` — Room database, DAOs, repositories
   - `di/` — Hilt dependency injection modules
   - `ui/` — Compose screens, components, theme, navigation
-  - `utils/` — BiometricHelper, MemoryMonitor, SecurityUtils, TTS
+  - `utils/` — BiometricHelper, CpuInfo, SecurityUtils, TTS
 - **`llama.cpp/`** — git submodule
 
 </details>

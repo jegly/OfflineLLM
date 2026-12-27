@@ -1,6 +1,7 @@
 package com.jegly.offlineLLM.ui.screens
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jegly.offlineLLM.ai.InferenceEngine
@@ -9,24 +10,21 @@ import com.jegly.offlineLLM.ai.SystemPrompts
 import com.jegly.offlineLLM.data.local.entities.Conversation
 import com.jegly.offlineLLM.data.local.entities.Message
 import com.jegly.offlineLLM.data.repository.ChatRepository
-import com.jegly.offlineLLM.data.repository.ExportData
-import com.jegly.offlineLLM.data.repository.ExportedChat
-import com.jegly.offlineLLM.data.repository.ExportedMessage
 import com.jegly.offlineLLM.data.repository.SettingsRepository
-import com.jegly.offlineLLM.utils.MemoryMonitor
-import com.jegly.offlineLLM.utils.TtsHelper
 import com.jegly.offlineLLM.utils.SecurityUtils
+import com.jegly.offlineLLM.utils.TtsHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class ChatUiState(
@@ -37,13 +35,10 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     val modelState: ModelManager.ModelState = ModelManager.ModelState.NotLoaded,
     val tokensPerSecond: Float? = null,
-    val memoryStatus: com.jegly.offlineLLM.utils.MemoryStatus? = null,
-    val showConversationDrawer: Boolean = false,
     val errorMessage: String? = null,
     val speakingMessageId: String? = null,
-    val sensitiveDataAccessibilityEnabled: Boolean = false,
     val contextUsed: Int = 0,
-    val contextMax: Int = 4096,
+    val contextMax: Int = 0,
 )
 
 @HiltViewModel
@@ -58,72 +53,27 @@ class ChatViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState
 
-    // Building a Json instance is expensive enough that kotlinx warns about doing
-    // it per call; chat export reuses this one.
-    private val exportJson = Json { prettyPrint = true }
-
-    private val memoryMonitor = MemoryMonitor(application)
     private val ttsHelper = TtsHelper(application)
-    private var navigationJob: kotlinx.coroutines.Job? = null
+
+    // Opening a conversation. Only the latest one matters.
+    private var navigationJob: Job? = null
+
+    // Cancelling this ends the reply early; the job still completes only once what was
+    // generated is saved, so joining it afterwards is safe.
+    private var generationJob: Job? = null
 
     init {
-        setupCollectors()
-        memoryMonitor.startMonitoring(viewModelScope)
-        viewModelScope.launch {
-            memoryMonitor.memoryStatus.collect { status ->
-                _uiState.update { it.copy(memoryStatus = status) }
-            }
-        }
-
-        // Poll settings so the accessibility marking + context bar max can toggle without restarting the Activity.
-        viewModelScope.launch {
-            while (true) {
-                _uiState.update {
-                    it.copy(
-                        sensitiveDataAccessibilityEnabled = settingsRepository.sensitiveDataAccessibilityEnabled,
-                        contextMax = settingsRepository.contextSize,
-                    )
-                }
-                delay(500)
-            }
-        }
-
-        // Watch context size — reload model when user changes it in Settings.
-        viewModelScope.launch {
-            var lastContextSize = settingsRepository.contextSize
-            while (true) {
-                delay(1000)
-                val current = settingsRepository.contextSize
-                if (current != lastContextSize) {
-                    lastContextSize = current
-                    val conv = _uiState.value.currentConversation
-                    val ready = _uiState.value.modelState is ModelManager.ModelState.Ready
-                    if (conv != null && ready && !_uiState.value.isGenerating) {
-                        modelManager.unloadModel()
-            _uiState.update { it.copy(contextUsed = 0) }
-                        loadModelForConversation(conv)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun setupCollectors() {
-        // Collect conversations
         viewModelScope.launch {
             chatRepository.getAllConversations().collect { conversations ->
                 _uiState.update { it.copy(conversations = conversations) }
             }
         }
-
-        // Collect model state
         viewModelScope.launch {
             modelManager.modelState.collect { state ->
-                _uiState.update { it.copy(modelState = state) }
+                _uiState.update { it.copy(modelState = state, contextMax = modelManager.contextSize) }
             }
         }
-
-        // Collect messages for current conversation
+        // Messages of the current conversation
         viewModelScope.launch {
             _uiState.map { it.currentConversation?.id }
                 .distinctUntilChanged()
@@ -140,244 +90,183 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun initialize() {
-        viewModelScope.launch {
-            // Load or create default conversation
-            val existing = chatRepository.getMostRecentConversation()
-            val conversation = existing ?: chatRepository.createConversation()
-            _uiState.update { it.copy(currentConversation = conversation) }
+    /**
+     * Called whenever the chat screen appears, so also after a rotation or a visit to
+     * Settings. Picks up changed settings; leaves a reply in progress alone.
+     */
+    fun initialize() = openConversation {
+        // The current conversation is gone if all chats were cleared in Settings.
+        _uiState.value.currentConversation?.let { chatRepository.getConversation(it.id) }
+            ?: chatRepository.getMostRecentConversation()
+            ?: chatRepository.createConversation()
+    }
 
-            // Load model
-            val modelId = settingsRepository.activeModelId
-            if (modelId != -1L) {
-                loadModelForConversation(conversation)
+    fun newConversation() = openConversation {
+        chatRepository.createConversation(title = "Chat ${chatRepository.getConversationCount() + 1}")
+    }
+
+    fun switchConversation(conversation: Conversation) = openConversation { conversation }
+
+    private fun openConversation(choose: suspend () -> Conversation) {
+        navigationJob?.cancel()
+        navigationJob = viewModelScope.launch {
+            val conversation = choose()
+            val isSame = conversation.id == _uiState.value.currentConversation?.id
+            if (isSame && generationJob?.isActive == true) return@launch
+
+            stopAndSaveReply()
+            _uiState.update {
+                it.copy(
+                    currentConversation = conversation,
+                    tokensPerSecond = if (isSame) it.tokensPerSecond else null,
+                    contextUsed = if (isSame) it.contextUsed else 0,
+                )
+            }
+            // Without a model the empty screen already says what to do.
+            if (settingsRepository.activeModelId != -1L) {
+                prepareSession(conversation.id).onFailure { showError(it) }
+            } else {
+                prepareSession(conversation.id)
             }
         }
     }
 
-    private suspend fun loadModelForConversation(conversation: Conversation) {
-        val modelId = settingsRepository.activeModelId
-        if (modelId == -1L) return
+    private suspend fun stopAndSaveReply() {
+        stopGeneration()
+        generationJob?.join()
+    }
 
-        val systemPrompt = SystemPrompts.getPrompt(
+    private suspend fun prepareSession(
+        conversationId: String,
+        history: suspend () -> List<Message> = { chatRepository.getMessagesSync(conversationId) },
+    ): Result<Unit> = modelManager.prepareSession(conversationId, currentSystemPrompt()) {
+        history().map { it.role to it.content }
+    }
+
+    private fun currentSystemPrompt(): String {
+        val prompt = SystemPrompts.getPrompt(
             settingsRepository.systemPromptKey,
             settingsRepository.customSystemPrompt,
             settingsRepository.translatorFrom,
             settingsRepository.translatorTo,
-        ).let {
-            if (settingsRepository.mathLatexHints)
-                "$it\nFor mathematical expressions, always use \$...\$ for inline math and \$\$...\$\$ for block math."
-            else it
-        }
-
-        // Get existing messages for context
-        val messages = chatRepository.getMessagesSync(conversation.id)
-        val history = messages.map { it.role to it.content }
-
-        modelManager.loadModel(
-            modelId = modelId,
-            systemPrompt = systemPrompt,
-            conversationHistory = history,
-            onSuccess = {},
-            onError = { e ->
-                _uiState.update { it.copy(errorMessage = e.message) }
-            }
         )
+        return if (settingsRepository.mathLatexHints) {
+            "$prompt\nFor mathematical expressions, always use \$...\$ for inline math and \$\$...\$\$ for block math."
+        } else prompt
     }
 
     fun sendMessage(text: String) {
         val sanitized = SecurityUtils.sanitizePrompt(text)
         if (sanitized.isBlank()) return
-
         val conversation = _uiState.value.currentConversation ?: return
+        if (_uiState.value.isGenerating) return
 
-        viewModelScope.launch {
-            // Save user message
-            chatRepository.addMessage(conversation.id, "user", sanitized)
-
-            // Auto-title on first message
-            if (conversation.title.startsWith("Chat ") || conversation.title == "New Chat") {
-                val autoTitle = sanitized.take(40).let { if (sanitized.length > 40) "$it..." else it }
-                val updated = conversation.copy(title = autoTitle)
-                chatRepository.updateConversation(updated)
-                _uiState.update { it.copy(currentConversation = updated) }
-            }
-
-            _uiState.update {
-                it.copy(
-                    isGenerating = true,
-                    partialResponse = "",
-                    tokensPerSecond = null,
-                    errorMessage = null,
-                )
-            }
-
-            // Gemma 4 (like every other arch) is templated natively by
-            // llama_chat_apply_template — no manual pre-formatting. The native
-            // layer feeds only the new turn incrementally into the KV cache.
-            inferenceEngine.generateResponse(
-                query = sanitized,
-                onToken = { partial ->
-                    _uiState.update { it.copy(partialResponse = partial) }
-                },
-                onComplete = { result ->
-                    viewModelScope.launch {
-                        chatRepository.addMessage(
-                            conversation.id, "assistant", result.response
-                        )
-                        _uiState.update {
-                            it.copy(
-                                isGenerating = false,
-                                partialResponse = "",
-                                tokensPerSecond = result.tokensPerSecond,
-                                contextUsed = result.contextLengthUsed,
-                                contextMax = settingsRepository.contextSize,
-                            )
-                        }
-                    }
-                },
-                onCancelled = {
-                    val partial = _uiState.value.partialResponse
-                    if (partial.isNotBlank()) {
-                        viewModelScope.launch {
-                            chatRepository.addMessage(
-                                conversation.id, "assistant", partial
-                            )
-                        }
-                    }
-                    _uiState.update {
-                        it.copy(isGenerating = false, partialResponse = "")
-                    }
-                },
-                onError = { e ->
-                    _uiState.update {
-                        it.copy(
-                            isGenerating = false,
-                            partialResponse = "",
-                            errorMessage = e.message,
-                        )
+        _uiState.update {
+            it.copy(isGenerating = true, partialResponse = "", tokensPerSecond = null, errorMessage = null)
+        }
+        val opening = navigationJob
+        generationJob = viewModelScope.launch {
+            val request = coroutineContext.job
+            try {
+                // Cancellable, unlike the rest: opening another chat cancels this job and
+                // then waits for it, so waiting here regardless would deadlock.
+                opening?.join()
+                // From here on, cancelling means "stop there", not "lose the reply".
+                withContext(NonCancellable) {
+                    try {
+                        reply(conversation, sanitized, shouldStop = { !request.isActive })
+                    } catch (e: Exception) {
+                        Log.w("ChatViewModel", "reply failed", e)
+                        // The native side may have stopped anywhere; rebuild it from the database.
+                        modelManager.invalidateSession()
+                        showError(e)
                     }
                 }
+            } finally {
+                _uiState.update { it.copy(isGenerating = false, partialResponse = "") }
+            }
+        }
+    }
+
+    private suspend fun reply(conversation: Conversation, text: String, shouldStop: () -> Boolean) {
+        val history = chatRepository.getMessagesSync(conversation.id)
+        chatRepository.addMessage(conversation.id, "user", text)
+        if (history.isEmpty() && AUTO_TITLE.matches(conversation.title)) {
+            val title = text.lineSequence().first().take(40).trim()
+                .let { if (it.length < text.length) "$it..." else it }
+            chatRepository.renameConversation(conversation.id, title)
+            updateCurrentTitle(conversation.id, title)
+        }
+
+        prepareSession(conversation.id) { history }.getOrThrow()
+
+        // The chat template is applied natively, and only the new turn is fed to the model.
+        val result = inferenceEngine.generate(
+            query = text,
+            maxTokens = settingsRepository.maxTokens,
+            stripThinking = settingsRepository.disableThinking,
+            shouldStop = shouldStop,
+            onUpdate = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
+        )
+        if (result.response.isNotBlank()) {
+            chatRepository.addMessage(conversation.id, "assistant", result.response)
+        } else {
+            // Stopped before anything was written, maybe before the model saw the message.
+            modelManager.invalidateSession()
+        }
+        _uiState.update {
+            it.copy(
+                tokensPerSecond = result.tokensPerSecond.takeIf { speed -> speed > 0f },
+                contextUsed = result.contextLengthUsed,
             )
         }
     }
 
     fun stopGeneration() {
-        inferenceEngine.stopGeneration()
-        _uiState.update { it.copy(isGenerating = false) }
-    }
-
-    fun newConversation() {
-        navigationJob?.cancel()
-        navigationJob = viewModelScope.launch {
-            // Save any in-progress partial response before unloading
-            val partial = _uiState.value.partialResponse
-            val currentConv = _uiState.value.currentConversation
-            if (partial.isNotBlank() && currentConv != null) {
-                chatRepository.addMessage(currentConv.id, "assistant", partial)
-            }
-            _uiState.update { it.copy(isGenerating = false, partialResponse = "") }
-
-            modelManager.unloadModel()
-            _uiState.update { it.copy(contextUsed = 0) }
-
-            val conversation = chatRepository.createConversation(
-                title = "Chat ${chatRepository.getConversationCount() + 1}"
-            )
-            _uiState.update {
-                it.copy(
-                    currentConversation = conversation,
-                    showConversationDrawer = false,
-                )
-            }
-            loadModelForConversation(conversation)
-        }
-    }
-
-    fun switchConversation(conversation: Conversation) {
-        if (conversation.id == _uiState.value.currentConversation?.id) {
-            _uiState.update { it.copy(showConversationDrawer = false) }
-            return
-        }
-        navigationJob?.cancel()
-        navigationJob = viewModelScope.launch {
-            // Save any in-progress partial response before unloading
-            val partial = _uiState.value.partialResponse
-            val currentConv = _uiState.value.currentConversation
-            if (partial.isNotBlank() && currentConv != null) {
-                chatRepository.addMessage(currentConv.id, "assistant", partial)
-            }
-            _uiState.update { it.copy(isGenerating = false, partialResponse = "") }
-
-            modelManager.unloadModel()
-            _uiState.update { it.copy(contextUsed = 0) }
-            _uiState.update {
-                it.copy(
-                    currentConversation = conversation,
-                    showConversationDrawer = false,
-                )
-            }
-            loadModelForConversation(conversation)
-        }
+        generationJob?.cancel()
+        inferenceEngine.requestStop()
     }
 
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
+            val isCurrent = _uiState.value.currentConversation?.id == conversationId
+            // A reply can't be saved to a conversation that no longer exists.
+            if (isCurrent) stopAndSaveReply()
             chatRepository.deleteConversation(conversationId)
-            if (_uiState.value.currentConversation?.id == conversationId) {
-                val next = chatRepository.getMostRecentConversation()
-                    ?: chatRepository.createConversation()
-                _uiState.update { it.copy(currentConversation = next) }
-                loadModelForConversation(next)
-            }
+            if (isCurrent) initialize()
         }
     }
 
     fun deleteMessage(messageId: String) {
         viewModelScope.launch {
             chatRepository.deleteMessage(messageId)
+            // The model still has the message in its context until this is rebuilt.
+            modelManager.invalidateSession()
         }
     }
 
     fun renameConversation(conversationId: String, newTitle: String) {
-        if (newTitle.isBlank()) return
+        val title = newTitle.trim()
+        if (title.isEmpty()) return
         viewModelScope.launch {
-            val conversation = chatRepository.getConversation(conversationId) ?: return@launch
-            val updated = conversation.copy(title = newTitle.trim(), updatedAt = System.currentTimeMillis())
-            chatRepository.updateConversation(updated)
-            if (_uiState.value.currentConversation?.id == conversationId) {
-                _uiState.update { it.copy(currentConversation = updated) }
-            }
+            chatRepository.renameConversation(conversationId, title)
+            updateCurrentTitle(conversationId, title)
         }
     }
 
-    fun toggleDrawer() {
-        _uiState.update { it.copy(showConversationDrawer = !it.showConversationDrawer) }
+    private fun updateCurrentTitle(conversationId: String, title: String) {
+        _uiState.update { state ->
+            val current = state.currentConversation
+            if (current?.id == conversationId) state.copy(currentConversation = current.copy(title = title)) else state
+        }
+    }
+
+    private fun showError(error: Throwable) {
+        _uiState.update { it.copy(errorMessage = error.message ?: "Something went wrong") }
     }
 
     fun dismissError() {
         _uiState.update { it.copy(errorMessage = null) }
-    }
-
-    suspend fun exportChats(): String {
-        val conversations = _uiState.value.conversations
-        val exportedChats = conversations.map { conv ->
-            val messages = chatRepository.getMessagesSync(conv.id)
-            ExportedChat(
-                title = conv.title,
-                systemPromptKey = conv.systemPromptKey,
-                createdAt = conv.createdAt,
-                messages = messages.map { msg ->
-                    ExportedMessage(
-                        role = msg.role,
-                        content = msg.content,
-                        timestamp = msg.timestamp,
-                    )
-                }
-            )
-        }
-        val data = ExportData(chats = exportedChats)
-        return exportJson.encodeToString(data)
     }
 
     fun speakMessage(messageId: String, text: String) {
@@ -392,11 +281,14 @@ class ChatViewModel @Inject constructor(
         _uiState.update { it.copy(speakingMessageId = null) }
     }
 
-
-
     override fun onCleared() {
         super.onCleared()
-        memoryMonitor.stopMonitoring()
+        inferenceEngine.requestStop()
         ttsHelper.shutdown()
+    }
+
+    private companion object {
+        // Titles the app gives new chats, as opposed to ones typed by the user.
+        val AUTO_TITLE = Regex("New Chat|Chat \\d+")
     }
 }

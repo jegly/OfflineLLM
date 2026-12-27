@@ -42,6 +42,7 @@ target_link_options(
 add_library(
         smollm
         SHARED
+        ChatFormat.cpp
         LLMInference.cpp
         smollm.cpp
 )

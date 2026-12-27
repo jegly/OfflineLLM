@@ -35,7 +35,7 @@ object FileUtils {
 
     fun readTextFromUri(context: Context, uri: Uri): String? {
         return try {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
         } catch (_: Exception) {
             null
         }
@@ -43,10 +43,11 @@ object FileUtils {
 
     fun writeTextToUri(context: Context, uri: Uri, text: String): Boolean {
         return try {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
+            // "wt": plain "w" leaves the tail of a longer existing file in place.
+            context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
                 output.write(text.toByteArray())
-            }
-            true
+                true
+            } ?: false
         } catch (_: Exception) {
             false
         }

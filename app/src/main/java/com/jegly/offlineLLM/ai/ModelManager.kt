@@ -7,9 +7,13 @@ import com.jegly.offlineLLM.data.repository.ChatRepository
 import com.jegly.offlineLLM.data.repository.SettingsRepository
 import com.jegly.offlineLLM.smollm.GGUFReader
 import com.jegly.offlineLLM.smollm.SmolLM
+import com.jegly.offlineLLM.utils.FileUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -34,6 +38,20 @@ class ModelManager(
     private val _modelState = MutableStateFlow<ModelState>(ModelState.NotLoaded)
     val modelState: StateFlow<ModelState> = _modelState
 
+    /** Context size of the loaded model, which may be below the setting. */
+    var contextSize: Int = 0
+        private set
+
+    // Everything that takes a reload to change. Sampling is applied separately.
+    private data class LoadKey(val path: String, val size: Long, val modified: Long, val params: SmolLM.InferenceParams)
+    private data class SessionKey(val conversationId: String, val systemPrompt: String)
+
+    // Guards the two keys below, which describe what the native side currently holds.
+    private val stateMutex = Mutex()
+    private var loaded: LoadKey? = null
+    private var sampling: SmolLM.InferenceParams? = null
+    private var session: SessionKey? = null
+
     suspend fun copyBundledModelIfNeeded(): Result<File> = withContext(Dispatchers.IO) {
         try {
             val assetModels = try {
@@ -54,10 +72,12 @@ class ModelManager(
                 return@withContext Result.success(modelFile)
             }
 
+            // Same .part dance as importModel(): an interrupted copy must not look finished.
+            val tempFile = File(modelsDir, "$assetFileName.part")
             context.assets.open("model/$assetFileName").use { input ->
                 val totalSize = input.available().toLong()
-                modelFile.outputStream().use { output ->
-                    val buffer = ByteArray(8192)
+                tempFile.outputStream().use { output ->
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
                     var copied = 0L
                     var bytesRead: Int
                     while (input.read(buffer).also { bytesRead = it } != -1) {
@@ -68,6 +88,11 @@ class ModelManager(
                         }
                     }
                 }
+            }
+
+            if (!tempFile.renameTo(modelFile)) {
+                tempFile.delete()
+                return@withContext Result.failure(Exception("Could not finalise bundled model"))
             }
 
             _copyProgress.value = 1f
@@ -83,18 +108,34 @@ class ModelManager(
         // otherwise an interrupted import leaves a truncated .gguf with a valid
         // header that passes the magic check but fails at load with
         // "tensor data is not within the file bounds".
-        val fileName = getFileNameFromUri(uri) ?: "imported_${System.currentTimeMillis()}.gguf"
+        // The name comes from another app, so keep only its last path segment.
+        val fileName = getFileNameFromUri(uri)?.let { File(it).name }
+            ?: "imported_${System.currentTimeMillis()}.gguf"
         val tempFile = File(modelsDir, "$fileName.part")
         try {
-            if (!fileName.endsWith(".gguf")) {
+            if (!fileName.endsWith(".gguf", ignoreCase = true)) {
                 return@withContext Result.failure(Exception("Only GGUF format models are supported"))
             }
 
+            // Left behind if the app was killed during an earlier import. A recent one may
+            // belong to an import that is still running.
+            val staleBefore = System.currentTimeMillis() - STALE_PART_AGE_MS
+            modelsDir.listFiles { file -> file.name.endsWith(".part") && file.lastModified() < staleBefore }
+                ?.forEach { it.delete() }
+
             val expectedSize = getSizeFromUri(uri)
+            if (expectedSize != null && expectedSize > modelsDir.usableSpace) {
+                return@withContext Result.failure(
+                    Exception(
+                        "Not enough free storage: the model needs ${FileUtils.formatFileSize(expectedSize)}, " +
+                        "${FileUtils.formatFileSize(modelsDir.usableSpace)} is free."
+                    )
+                )
+            }
 
             val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output ->
-                    input.copyTo(output, bufferSize = 8192)
+                    input.copyTo(output, bufferSize = COPY_BUFFER_SIZE)
                 }
             } ?: return@withContext Result.failure(Exception("Could not read selected file"))
 
@@ -144,62 +185,87 @@ class ModelManager(
         }
     }
 
-    suspend fun loadModel(
-        modelId: Long,
-        systemPrompt: String = "",
-        conversationHistory: List<Pair<String, String>> = emptyList(),
-        onSuccess: () -> Unit = {},
-        onError: (Exception) -> Unit = {},
-    ) {
-        _modelState.value = ModelState.Loading
+    /**
+     * Gets the active model ready to continue [conversationId], doing as little as possible:
+     * nothing if it already is, a reset if only the conversation or system prompt changed,
+     * and a reload only for a different model or load setting. Must not be called while a
+     * reply is being generated.
+     *
+     * @param history messages so far, oldest first; only called when they are needed
+     */
+    suspend fun prepareSession(
+        conversationId: String,
+        systemPrompt: String,
+        history: suspend () -> List<Pair<String, String>>,
+    ): Result<Unit> = withContext(NonCancellable) {
+        stateMutex.withLock {
+            try {
+                val modelId = settingsRepository.activeModelId
+                if (modelId == -1L) {
+                    unloadLocked()
+                    return@withLock Result.failure(Exception("No model selected"))
+                }
+                val model = chatRepository.getModel(modelId) ?: throw Exception("Model not found")
+                val file = File(model.path)
+                if (!file.exists()) throw Exception("Model file missing at ${model.path}")
 
-        val model = chatRepository.getModel(modelId)
-        if (model == null) {
-            _modelState.value = ModelState.Error("Model not found")
-            onError(Exception("Model not found"))
-            return
-        }
+                val params = currentParams()
+                val key = LoadKey(model.path, file.length(), file.lastModified(), params.withoutSampling())
+                if (loaded != key) {
+                    _modelState.value = ModelState.Loading
+                    loaded = null
+                    session = null
+                    withContext(Dispatchers.IO) { ensureBackendsLoaded() }
+                    contextSize = inferenceEngine.loadModel(model.path, params)
+                    loaded = key
+                    sampling = params
+                } else if (sampling != params) {
+                    inferenceEngine.setSampling(params)
+                    sampling = params
+                }
 
-        if (!File(model.path).exists()) {
-            _modelState.value = ModelState.Error("Model file missing")
-            onError(Exception("Model file missing at ${model.path}"))
-            return
-        }
-
-        inferenceEngine.unloadModel()
-        ensureBackendsLoaded()
-
-        val params = SmolLM.InferenceParams(
-            temperature = settingsRepository.temperature,
-            topP = settingsRepository.topP,
-            topK = settingsRepository.topK,
-            minP = settingsRepository.minP,
-            repeatPenalty = settingsRepository.repeatPenalty,
-            contextSize = settingsRepository.contextSize.toLong(),
-            numThreads = settingsRepository.numThreads,
-            numThreadsBatch = Runtime.getRuntime().availableProcessors(),
-            nGpuLayers = if (settingsRepository.useGpu) settingsRepository.gpuLayers else 0,
-            useMmap = settingsRepository.useMmap,
-            useMlock = settingsRepository.useMlock,
-            kvCacheQ8 = settingsRepository.kvCacheQ8,
-        )
-
-        inferenceEngine.loadModel(
-            modelPath = model.path,
-            params = params,
-            systemPrompt = systemPrompt,
-            conversationHistory = conversationHistory,
-            onSuccess = {
+                val wanted = SessionKey(conversationId, systemPrompt)
+                if (session != wanted) {
+                    session = null
+                    inferenceEngine.startSession(systemPrompt, history())
+                    session = wanted
+                }
                 _modelState.value = ModelState.Ready
-                settingsRepository.activeModelId = modelId
-                onSuccess()
-            },
-            onError = { e ->
+                Result.success(Unit)
+            } catch (e: Exception) {
                 _modelState.value = ModelState.Error(e.message ?: "Unknown error")
-                onError(e)
+                Result.failure(e)
             }
-        )
+        }
     }
+
+    /** Makes the next [prepareSession] rebuild the conversation from the stored messages. */
+    suspend fun invalidateSession() = stateMutex.withLock { session = null }
+
+    private suspend fun unloadLocked() {
+        loaded = null
+        session = null
+        inferenceEngine.unloadModel()
+        _modelState.value = ModelState.NotLoaded
+    }
+
+    private fun currentParams() = SmolLM.InferenceParams(
+        temperature = settingsRepository.temperature,
+        topP = settingsRepository.topP,
+        topK = settingsRepository.topK,
+        minP = settingsRepository.minP,
+        repeatPenalty = settingsRepository.repeatPenalty,
+        contextSize = settingsRepository.contextSize.toLong(),
+        numThreads = settingsRepository.numThreads,
+        numThreadsBatch = Runtime.getRuntime().availableProcessors(),
+        nGpuLayers = if (settingsRepository.useGpu) settingsRepository.gpuLayers else 0,
+        useMmap = settingsRepository.useMmap,
+        useMlock = settingsRepository.useMlock,
+        kvCacheQ8 = settingsRepository.kvCacheQ8,
+    )
+
+    private fun SmolLM.InferenceParams.withoutSampling() =
+        copy(minP = 0f, temperature = 0f, topP = 0f, topK = 0, repeatPenalty = 0f)
 
     private fun ensureBackendsLoaded() {
         inferenceEngine.initBackends(context.applicationInfo.nativeLibraryDir ?: "")
@@ -221,46 +287,36 @@ class ModelManager(
         return inferenceEngine.getBackendInfo()
     }
 
-    suspend fun unloadModel() {
-        inferenceEngine.unloadModel()
-        _modelState.value = ModelState.NotLoaded
-    }
-
-    suspend fun getAvailableModels(): List<ModelInfo> {
-        val models = chatRepository.getAllModelsSync()
-        for (model in models) {
-            if (!File(model.path).exists()) {
-                chatRepository.deleteModel(model.id)
-            }
-        }
-        return chatRepository.getAllModelsSync()
-    }
-
     suspend fun deleteModel(modelId: Long) {
-        val model = chatRepository.getModel(modelId)
-        if (model != null) {
-            File(model.path).delete()
-            chatRepository.deleteModel(modelId)
-            if (settingsRepository.activeModelId == modelId) {
-                settingsRepository.activeModelId = -1
-            }
+        val model = chatRepository.getModel(modelId) ?: return
+        // Before the row goes: the model list is redrawn from this as soon as it does.
+        if (settingsRepository.activeModelId == modelId) {
+            settingsRepository.activeModelId = -1
         }
+        stateMutex.withLock {
+            if (loaded?.path == model.path) unloadLocked()
+        }
+        withContext(Dispatchers.IO) { File(model.path).delete() }
+        chatRepository.deleteModel(modelId)
     }
 
     private suspend fun registerModelIfNeeded(file: File, isBundled: Boolean): ModelInfo {
         val existing = chatRepository.getModelByPath(file.absolutePath)
-        if (existing != null) return existing
+        // Importing a file under a name already in use replaces that model.
+        if (existing != null && existing.sizeBytes == file.length()) return existing
 
         var contextSize = 2048
         var chatTemplate = ""
         try {
-            val reader = GGUFReader()
-            reader.load(file.absolutePath)
-            contextSize = reader.getContextSize()?.toInt() ?: 2048
-            chatTemplate = reader.getChatTemplate() ?: ""
+            GGUFReader().use { reader ->
+                reader.load(file.absolutePath)
+                contextSize = reader.getContextSize()?.toInt() ?: 2048
+                chatTemplate = reader.getChatTemplate() ?: ""
+            }
         } catch (_: Exception) {}
 
         val modelInfo = ModelInfo(
+            id = existing?.id ?: 0,
             name = file.nameWithoutExtension.replace("_", " ").replace("-", " "),
             path = file.absolutePath,
             sizeBytes = file.length(),
@@ -300,5 +356,10 @@ class ModelManager(
                 cursor.getString(nameIndex)
             } else null
         }
+    }
+
+    private companion object {
+        const val COPY_BUFFER_SIZE = 1 shl 20
+        const val STALE_PART_AGE_MS = 10 * 60 * 1000L
     }
 }

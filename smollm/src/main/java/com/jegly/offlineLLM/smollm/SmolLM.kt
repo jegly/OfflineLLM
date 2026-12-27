@@ -1,11 +1,13 @@
 package com.jegly.offlineLLM.smollm
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/**
+ * Kotlin side of the JNI wrapper: one model with one conversation. Calls must not overlap,
+ * except [requestStop], which may come from any thread.
+ */
 class SmolLM {
     companion object {
         private const val TAG = "SmolLM"
@@ -19,6 +21,9 @@ class SmolLM {
     }
 
     @Volatile private var nativePtr = 0L
+
+    // Held while the native object is freed, so requestStop() can't touch a dead pointer.
+    private val handleLock = Any()
 
     data class InferenceParams(
         val minP: Float = 0.1f,
@@ -48,8 +53,11 @@ class SmolLM {
 
     suspend fun load(modelPath: String, params: InferenceParams = InferenceParams()) =
         withContext(Dispatchers.IO) {
-            val ggufReader = GGUFReader()
-            ggufReader.load(modelPath)
+            close()
+            val (declaredContextSize, declaredChatTemplate) = GGUFReader().use { reader ->
+                reader.load(modelPath)
+                reader.getContextSize() to reader.getChatTemplate()
+            }
             // Clamp the GGUF's declared context to something a phone can actually
             // hold. Modern models advertise enormous training contexts — Qwen3.5-2B
             // declares 262144 — and honouring that verbatim allocates a KV cache and
@@ -62,9 +70,12 @@ class SmolLM {
                 fileSizeBytes > 1L * 1024 * 1024 * 1024 -> 8192L // 1–2 GB
                 else -> 8192L
             }
-            val rawContextSize = ggufReader.getContextSize() ?: DefaultParams.CONTEXT_SIZE
+            val rawContextSize = declaredContextSize ?: DefaultParams.CONTEXT_SIZE
             val modelContextSize = minOf(rawContextSize, maxContextBySize)
-            val modelChatTemplate = ggufReader.getChatTemplate() ?: DefaultParams.CHAT_TEMPLATE
+            val modelChatTemplate = declaredChatTemplate ?: DefaultParams.CHAT_TEMPLATE
+            // Past the length a model was trained on, its output degrades into noise.
+            val contextSize = (params.contextSize ?: modelContextSize)
+                .coerceAtMost(declaredContextSize ?: Long.MAX_VALUE)
             nativePtr = loadModel(
                 modelPath,
                 params.minP,
@@ -73,7 +84,7 @@ class SmolLM {
                 params.topK,
                 params.repeatPenalty,
                 params.storeChats,
-                params.contextSize ?: modelContextSize,
+                contextSize,
                 params.chatTemplate ?: modelChatTemplate,
                 params.numThreads,
                 params.useMmap,
@@ -146,37 +157,48 @@ class SmolLM {
         return getContextSizeUsed(nativePtr)
     }
 
-    fun stop() {
-        val ptr = nativePtr
-        if (ptr != 0L) stopCompletion(ptr)
+    /** Context size of the loaded model, which may be smaller than the one asked for. */
+    fun getContextLength(): Int {
+        verifyHandle()
+        return getContextSize(nativePtr)
     }
 
-    fun getResponseAsFlow(query: String): Flow<String> = flow {
+    /** Applies new sampling settings without reloading the model. */
+    fun setSampling(params: InferenceParams) {
         verifyHandle()
-        val ptr = nativePtr
-        startCompletion(ptr, query)
-        try {
-            while (nativePtr != 0L) {
-                val piece = completionLoop(nativePtr)
-                if (piece == "[EOG]") break
-                emit(piece)
-            }
-        } finally {
-            if (nativePtr != 0L) stopCompletion(nativePtr)
+        setSampling(
+            nativePtr, params.minP, params.temperature, params.topP, params.topK, params.repeatPenalty,
+        )
+    }
+
+    /** Forgets the conversation and keeps the model loaded. */
+    fun resetChat() {
+        verifyHandle()
+        resetChat(nativePtr)
+    }
+
+    /** Ends a running [generate] early. Safe from any thread; does nothing when idle. */
+    fun requestStop() {
+        synchronized(handleLock) {
+            if (nativePtr != 0L) requestStop(nativePtr)
         }
     }
 
-    fun getResponse(query: String): String {
+    /**
+     * Generates a reply to [query], calling [onPiece] on this thread for every token. A
+     * piece is empty while a multi-token character is incomplete. Return false to stop.
+     */
+    fun generate(query: String, onPiece: (String) -> Boolean) {
         verifyHandle()
         startCompletion(nativePtr, query)
-        var piece = completionLoop(nativePtr)
-        var response = ""
-        while (piece != "[EOG]") {
-            response += piece
-            piece = completionLoop(nativePtr)
+        try {
+            while (true) {
+                val piece = completionLoop(nativePtr) ?: break
+                if (!onPiece(piece)) break
+            }
+        } finally {
+            stopCompletion(nativePtr)
         }
-        stopCompletion(nativePtr)
-        return response
     }
 
     fun benchModel(pp: Int, tg: Int, pl: Int, nr: Int): String {
@@ -185,10 +207,10 @@ class SmolLM {
     }
 
     fun close() {
-        if (nativePtr != 0L) {
+        synchronized(handleLock) {
             val ptr = nativePtr
-            nativePtr = 0L  // zero before native free so flow loops see it immediately
-            close(ptr)
+            nativePtr = 0L
+            if (ptr != 0L) close(ptr)
         }
     }
 
@@ -211,9 +233,15 @@ class SmolLM {
     private external fun addChatMessage(modelPtr: Long, message: String, role: String)
     private external fun getResponseGenerationSpeed(modelPtr: Long): Float
     private external fun getContextSizeUsed(modelPtr: Long): Int
+    private external fun getContextSize(modelPtr: Long): Int
+    private external fun setSampling(
+        modelPtr: Long, minP: Float, temperature: Float, topP: Float, topK: Int, repeatPenalty: Float
+    )
+    private external fun resetChat(modelPtr: Long)
+    private external fun requestStop(modelPtr: Long)
     private external fun close(modelPtr: Long)
     private external fun startCompletion(modelPtr: Long, prompt: String)
-    private external fun completionLoop(modelPtr: Long): String
+    private external fun completionLoop(modelPtr: Long): String?
     private external fun stopCompletion(modelPtr: Long)
     private external fun benchModel(modelPtr: Long, pp: Int, tg: Int, pl: Int, nr: Int): String
 }

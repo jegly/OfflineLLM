@@ -2,8 +2,8 @@
 #include "ggml-backend.h"
 #include <jni.h>
 #include <android/log.h>
-#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 // Loads the ggml backend plugins (libggml-cpu-android_*.so variants + libggml-vulkan.so)
@@ -11,10 +11,15 @@
 // actual features (dotprod/fp16/i8mm/SVE...) and keeps only the best one. Idempotent.
 extern "C" JNIEXPORT void JNICALL
 Java_com_jegly_offlineLLM_smollm_SmolLM_initBackends(JNIEnv* env, jobject thiz, jstring nativeLibDir) {
-    static std::atomic_bool initialized{false};
-    if (initialized.exchange(true)) {
+    // A second caller has to wait for the first: the registry is not usable until every
+    // plugin has loaded, and Settings and a model load can both get here at launch.
+    static std::mutex initMutex;
+    static bool initialized = false;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (initialized) {
         return;
     }
+    initialized = true;
     jboolean isCopy = true;
     const char* dirCstr = env->GetStringUTFChars(nativeLibDir, &isCopy);
     if (dirCstr != nullptr && dirCstr[0] != '\0') {
@@ -168,6 +173,26 @@ Java_com_jegly_offlineLLM_smollm_SmolLM_loadModel(JNIEnv* env, jobject thiz, jst
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_setSampling(JNIEnv* env, jobject thiz, jlong modelPtr, jfloat minP,
+                                                    jfloat temperature, jfloat topP, jint topK,
+                                                    jfloat repeatPenalty) {
+    auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
+    llmInference->setSampling(minP, temperature, topP, topK, repeatPenalty);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_resetChat(JNIEnv* env, jobject thiz, jlong modelPtr) {
+    auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
+    llmInference->resetChat();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_requestStop(JNIEnv* env, jobject thiz, jlong modelPtr) {
+    auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
+    llmInference->requestStop();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_jegly_offlineLLM_smollm_SmolLM_addChatMessage(JNIEnv* env, jobject thiz, jlong modelPtr, jstring message,
                                                  jstring role) {
     jboolean    isCopy       = true;
@@ -191,6 +216,12 @@ Java_com_jegly_offlineLLM_smollm_SmolLM_getContextSizeUsed(JNIEnv* env, jobject 
     return llmInference->getContextSizeUsed();
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_getContextSize(JNIEnv* env, jobject thiz, jlong modelPtr) {
+    auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
+    return llmInference->getContextSize();
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_jegly_offlineLLM_smollm_SmolLM_close(JNIEnv* env, jobject thiz, jlong modelPtr) {
     auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
@@ -212,12 +243,13 @@ Java_com_jegly_offlineLLM_smollm_SmolLM_startCompletion(JNIEnv* env, jobject thi
     env->ReleaseStringUTFChars(prompt, promptCstr);
 }
 
+// Returns null once the reply is finished.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_jegly_offlineLLM_smollm_SmolLM_completionLoop(JNIEnv* env, jobject thiz, jlong modelPtr) {
     auto* llmInference = reinterpret_cast<LLMInference*>(modelPtr);
     try {
-        std::string response = llmInference->completionLoop();
-        return env->NewStringUTF(response.c_str());
+        std::optional<std::string> piece = llmInference->completionLoop();
+        return piece ? env->NewStringUTF(piece->c_str()) : nullptr;
     } catch (std::exception& error) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
         return nullptr;

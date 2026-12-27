@@ -97,6 +97,10 @@ android {
                 // with a fixed GGML_CPU_ARM_ARCH pin, which would trade the whole ladder
                 // for one hard-coded floor.
                 arguments += "-DGGML_CPU_ALL_VARIANTS=ON"
+                // ggml's own thread pool instead of OpenMP. ggml defaults to OpenMP when the
+                // toolchain has it, whose runtime keeps idle threads spinning and resizes
+                // its team whenever prompt and generation thread counts differ.
+                arguments += "-DGGML_OPENMP=OFF"
                 if (sdkDir.isNotEmpty()) {
                     // Only pin ninja when the SDK actually ships one — hosts like
                     // F-Droid's buildserver ship a different one and AGP falls back fine.

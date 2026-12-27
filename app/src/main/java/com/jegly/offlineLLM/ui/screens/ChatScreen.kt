@@ -1,6 +1,5 @@
 package com.jegly.offlineLLM.ui.screens
 
-import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,9 +57,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.SemanticsPropertyKey
-import androidx.compose.ui.semantics.SemanticsPropertyReceiver
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -73,9 +69,6 @@ import com.jegly.offlineLLM.ui.components.MessageBubble
 import com.jegly.offlineLLM.ui.components.StreamingMessage
 import kotlinx.coroutines.launch
 
-private val SensitiveDataKey = SemanticsPropertyKey<Boolean>("SensitiveData")
-private var SemanticsPropertyReceiver.sensitiveData by SensitiveDataKey
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -83,14 +76,6 @@ fun ChatScreen(
     viewModel: ChatViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val sensitiveDataModifier = if (
-        uiState.sensitiveDataAccessibilityEnabled &&
-        Build.VERSION.SDK_INT >= 36 // Android 16+
-    ) {
-        Modifier.semantics { sensitiveData = true }
-    } else {
-        Modifier
-    }
     var inputText by rememberSaveable { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<com.jegly.offlineLLM.data.local.entities.Message?>(null) }
     var showSearch by rememberSaveable { mutableStateOf(false) }
@@ -106,9 +91,8 @@ fun ChatScreen(
 
     val isAtBottom by remember {
         derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()
-            val total = listState.layoutInfo.totalItemsCount
-            lastVisible == null || lastVisible.index >= total - 2
+            // Not "is the last item visible": a long reply fills the screen by itself.
+            !listState.canScrollForward
         }
     }
 
@@ -129,10 +113,12 @@ fun ChatScreen(
     }
 
     LaunchedEffect(uiState.messages.size, uiState.partialResponse) {
-        if (autoScrollEnabled) {
+        if (autoScrollEnabled && searchQuery.isBlank()) {
             val totalItems = uiState.messages.size + (if (uiState.isGenerating) 1 else 0)
             if (totalItems > 0) {
-                listState.scrollToItem(totalItems - 1)
+                // The offset is clamped to the end of the list. Without it a reply taller
+                // than the screen would stay pinned to its first line.
+                listState.scrollToItem(totalItems - 1, scrollOffset = 1_000_000)
             }
         }
     }
@@ -144,9 +130,7 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(uiState.showConversationDrawer) {
-        if (uiState.showConversationDrawer) drawerState.open() else drawerState.close()
-    }
+    val closeDrawer: () -> Unit = { scope.launch { drawerState.close() } }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -154,10 +138,16 @@ fun ChatScreen(
             ConversationDrawer(
                 conversations = uiState.conversations,
                 currentId = uiState.currentConversation?.id,
-                onSelect = { viewModel.switchConversation(it) },
+                onSelect = {
+                    viewModel.switchConversation(it)
+                    closeDrawer()
+                },
                 onDelete = { viewModel.deleteConversation(it.id) },
                 onRename = { conv, newTitle -> viewModel.renameConversation(conv.id, newTitle) },
-                onNew = { viewModel.newConversation() },
+                onNew = {
+                    viewModel.newConversation()
+                    closeDrawer()
+                },
             )
         },
         gesturesEnabled = true,
@@ -230,7 +220,6 @@ fun ChatScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .then(sensitiveDataModifier)
             ) {
                 // Context-usage bar — scales to whatever contextMax is set in Settings
                 if (uiState.modelState is ModelManager.ModelState.Ready && uiState.contextMax > 0) {
@@ -295,8 +284,10 @@ fun ChatScreen(
                 }
 
                 // Filter messages by search
-                val displayMessages = if (searchQuery.isBlank()) uiState.messages
+                val displayMessages = remember(uiState.messages, searchQuery) {
+                    if (searchQuery.isBlank()) uiState.messages
                     else uiState.messages.filter { it.content.contains(searchQuery, ignoreCase = true) }
+                }
 
                 LazyColumn(
                     modifier = Modifier
@@ -432,7 +423,7 @@ private fun ConversationDrawer(
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
         LazyColumn {
-            items(conversations) { conversation ->
+            items(conversations, key = { it.id }) { conversation ->
                 NavigationDrawerItem(
                     label = {
                         Text(

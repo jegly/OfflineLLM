@@ -8,19 +8,16 @@ import androidx.lifecycle.viewModelScope
 import com.jegly.offlineLLM.ai.ModelManager
 import com.jegly.offlineLLM.data.local.entities.ModelInfo
 import com.jegly.offlineLLM.data.repository.ChatRepository
-import com.jegly.offlineLLM.data.repository.ExportData
-import com.jegly.offlineLLM.data.repository.ExportedChat
-import com.jegly.offlineLLM.data.repository.ExportedMessage
 import com.jegly.offlineLLM.data.repository.SettingsRepository
 import com.jegly.offlineLLM.ui.theme.ThemeMode
 import com.jegly.offlineLLM.utils.FileUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class SettingsUiState(
@@ -89,7 +86,7 @@ class SettingsViewModel @Inject constructor(
             }
         }
         // Off the main thread: first call may initialise the Vulkan instance.
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
             val gpuName = modelManager.getGpuDeviceInfo()
             // Same backend registry, already loaded by the call above.
             val backends = modelManager.getBackendInfo()
@@ -321,6 +318,10 @@ class SettingsViewModel @Inject constructor(
             _uiState.update { it.copy(isImportingModel = false) }
             result.fold(
                 onSuccess = { model ->
+                    // The first import becomes the active model, after the list was drawn.
+                    if (settingsRepository.activeModelId == model.id) {
+                        _uiState.update { it.copy(activeModel = model) }
+                    }
                     Toast.makeText(application, "Model imported: ${model.name}", Toast.LENGTH_SHORT).show()
                 },
                 onFailure = { e ->
@@ -332,36 +333,32 @@ class SettingsViewModel @Inject constructor(
 
     fun exportChats(uri: Uri) {
         viewModelScope.launch {
-            try {
-                val json = Json { prettyPrint = true }
-                val exportData = ExportData(chats = emptyList())
-                val jsonString = json.encodeToString(exportData)
-                FileUtils.writeTextToUri(application, uri, jsonString)
-                Toast.makeText(application, "Chats exported", Toast.LENGTH_SHORT).show()
+            val saved = try {
+                val json = chatRepository.exportChatsToJson()
+                withContext(Dispatchers.IO) { FileUtils.writeTextToUri(application, uri, json) }
             } catch (e: Exception) {
-                Toast.makeText(application, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                false
             }
+            val message = if (saved) "Chats exported" else "Export failed: the file could not be written"
+            Toast.makeText(application, message, Toast.LENGTH_LONG).show()
         }
     }
 
     fun importChats(uri: Uri) {
         viewModelScope.launch {
-            try {
-                val jsonString = FileUtils.readTextFromUri(application, uri)
-                if (jsonString != null) {
-                    val result = chatRepository.importChatsFromJson(jsonString)
-                    result.fold(
-                        onSuccess = { count ->
-                            Toast.makeText(application, "Imported $count chats", Toast.LENGTH_SHORT).show()
-                        },
-                        onFailure = { e ->
-                            Toast.makeText(application, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                Toast.makeText(application, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
+            val json = withContext(Dispatchers.IO) { FileUtils.readTextFromUri(application, uri) }
+            if (json == null) {
+                Toast.makeText(application, "Import failed: the file could not be read", Toast.LENGTH_LONG).show()
+                return@launch
             }
+            withContext(Dispatchers.Default) { chatRepository.importChatsFromJson(json) }.fold(
+                onSuccess = { count ->
+                    Toast.makeText(application, "Imported $count chats", Toast.LENGTH_SHORT).show()
+                },
+                onFailure = { e ->
+                    Toast.makeText(application, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            )
         }
     }
 

@@ -14,6 +14,9 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
     fun getAllConversations(): Flow<List<Conversation>>
 
+    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
+    suspend fun getAllConversationsSync(): List<Conversation>
+
     @Query("SELECT * FROM conversations WHERE id = :id")
     suspend fun getConversation(id: String): Conversation?
 
@@ -25,6 +28,9 @@ interface ConversationDao {
 
     @Update
     suspend fun update(conversation: Conversation)
+
+    @Query("UPDATE conversations SET title = :title WHERE id = :id")
+    suspend fun updateTitle(id: String, title: String)
 
     @Query("DELETE FROM conversations WHERE id = :id")
     suspend fun delete(id: String)

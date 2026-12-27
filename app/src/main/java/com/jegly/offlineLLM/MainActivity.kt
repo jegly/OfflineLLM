@@ -1,20 +1,27 @@
 package com.jegly.offlineLLM
 
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.navigation.compose.rememberNavController
 import com.jegly.offlineLLM.BuildConfig
@@ -54,11 +61,8 @@ class MainActivity : FragmentActivity() {
         authRequired = settingsRepository.biometricLock
         applyWindowSecurityToggles()
 
-        if (authRequired) {
-            authenticateWithBiometric()
-        } else {
-            isAuthenticated = true
-        }
+        // onResume() follows and shows the prompt.
+        if (!authRequired) isAuthenticated = true
 
         val themeModeState = mutableStateOf(
             try { ThemeMode.valueOf(settingsRepository.themeMode) }
@@ -76,14 +80,9 @@ class MainActivity : FragmentActivity() {
         setContent {
             val themeMode by themeModeState
 
-            // Poll for theme changes when returning from Settings
-            androidx.compose.runtime.LaunchedEffect(Unit) {
-                kotlinx.coroutines.flow.flow {
-                    while (true) {
-                        emit(settingsRepository.themeMode)
-                        kotlinx.coroutines.delay(500)
-                    }
-                }.collect { _ ->
+            // Apply changes made in Settings as they happen.
+            LaunchedEffect(Unit) {
+                settingsRepository.revision.collect {
                     try {
                         val mode = ThemeMode.valueOf(settingsRepository.themeMode)
                         if (mode != themeModeState.value) {
@@ -167,10 +166,18 @@ class MainActivity : FragmentActivity() {
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "Authentication required",
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "Authentication required",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Button(
+                                    onClick = { authenticate() },
+                                    modifier = Modifier.padding(top = 16.dp),
+                                ) {
+                                    Text("Unlock")
+                                }
+                            }
                         }
                     }
                 }
@@ -184,7 +191,7 @@ class MainActivity : FragmentActivity() {
         applyWindowSecurityToggles()
 
         if (authRequired && !isAuthenticated) {
-            authenticateWithBiometric()
+            authenticate()
         } else if (!authRequired) {
             isAuthenticated = true
         }
@@ -199,27 +206,20 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun authenticateWithBiometric() {
+    /**
+     * Only a successful prompt unlocks. Errors, including the lockout after too many failed
+     * attempts, leave the app locked with a button to try again.
+     */
+    private fun authenticate() {
         val helper = BiometricHelper(this)
-
-        when (helper.canAuthenticate()) {
-            BiometricHelper.BiometricStatus.AVAILABLE -> {
-                helper.authenticate(
-                    onSuccess = { isAuthenticated = true },
-                    onFailure = { _, _ -> },
-                    onError = { code, _ ->
-                        if (code != 10 && code != 13) {
-                            isAuthenticated = true
-                        }
-                    }
-                )
-            }
-            BiometricHelper.BiometricStatus.NOT_ENROLLED -> {
-                isAuthenticated = true
-            }
-            else -> {
-                isAuthenticated = true
-            }
+        when {
+            helper.canAuthenticate() == BiometricHelper.BiometricStatus.AVAILABLE ->
+                helper.authenticate(useDeviceCredential = false) { isAuthenticated = true }
+            helper.hasDeviceCredential() ->
+                helper.authenticate(useDeviceCredential = true) { isAuthenticated = true }
+            // No biometrics and no screen lock: nothing on the device can verify anyone,
+            // and refusing would lock the owner out of their chats for good.
+            else -> isAuthenticated = true
         }
     }
 
@@ -231,6 +231,18 @@ class MainActivity : FragmentActivity() {
             )
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+
+        val content = window.decorView
+        // Drops touches that arrive while another app's window covers this one.
+        content.filterTouchesWhenObscured = settingsRepository.tapjackingProtectionEnabled
+        if (Build.VERSION.SDK_INT >= 34) {
+            // Always explicit: left on auto, the touch filter above would turn this on too.
+            // Assistive tools such as TalkBack are exempt from it.
+            val sensitive = Build.VERSION.SDK_INT >= 36 && settingsRepository.sensitiveDataAccessibilityEnabled
+            content.setAccessibilityDataSensitive(
+                if (sensitive) View.ACCESSIBILITY_DATA_SENSITIVE_YES else View.ACCESSIBILITY_DATA_SENSITIVE_NO
+            )
         }
     }
 }
